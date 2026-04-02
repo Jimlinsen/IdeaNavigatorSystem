@@ -81,7 +81,7 @@ function SettingsModal({ isOpen, onClose }) {
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
       <div className="absolute inset-0 bg-black/60 backdrop-blur-sm" onClick={onClose} />
-      <div className="relative bg-slate-900 rounded-2xl border border-white/10 w-full max-w-lg overflow-hidden shadow-2xl">
+      <div className="relative bg-slate-900 rounded-2xl border border-white/10 w-full max-w-lg max-h-[90vh] overflow-y-auto shadow-2xl">
         <div className="flex items-center justify-between px-6 py-4 border-b border-white/10">
           <div className="flex items-center gap-3">
             <div className="w-10 h-10 rounded-xl bg-gradient-to-br from-cyan-500 to-purple-500 flex items-center justify-center">
@@ -1043,15 +1043,18 @@ export default function IdeaNavigatorSystem() {
     "💰 我想理财"
   ];
 
+  const hasCheckedRef = useRef(false);
   useEffect(() => {
     fetch('/api/llm/status').then(r => r.json()).then(d => {
       setApiStatus(d);
-      if (d.status === 'not_configured' || d.status === 'error') {
+      if (!hasCheckedRef.current && (d.status === 'not_configured' || d.status === 'error')) {
         setShowSettings(true);
       }
+      hasCheckedRef.current = true;
     }).catch(() => {
       setApiStatus({ status: 'error' });
-      setShowSettings(true);
+      if (!hasCheckedRef.current) setShowSettings(true);
+      hasCheckedRef.current = true;
     });
   }, [showSettings]);
 
