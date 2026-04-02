@@ -1,0 +1,33 @@
+# Environment variables
+.env
+.env.*
+!.env.example
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+venv/
+*.egg-info/
+
+# Node
+node_modules/
+dist/
+
+# IDE & OS
+.DS_Store
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Local data
+backend/data/projects/*.json
+content/
+COMMERCIALIZATION_PLAN.md
+
+# Local settings
+.claude/
+CLAUDE.md
+*.skill
