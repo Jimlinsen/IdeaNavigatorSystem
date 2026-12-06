@@ -1,2329 +1,426 @@
-# 想法导航系统 (Idea-to-Reality Navigator)
-# 完整项目档案 v2.0
+# IdeaNavigator 设计方案 v3
 
-> **项目代号**: IRNS (Idea-to-Reality Navigation System)
-> **哲学基础**: 维特根斯坦《逻辑哲学论》形式化重构
-> **核心理念**: 想法是方程 f(x)=T，现实是解 x=a，导航是求解过程
+> 代号仍是 IRNS。这份文档取代 v2 档案，按仓库里已经能跑的代码来定边界。
+> 产品一句话：把一句模糊的想法收成可验证命题 `(P ∧ A) → Q`，再拆成任务图，并用链式思维标出价值转化卡在哪一态。
 
----
+v2 把 PostgreSQL、pgvector、Redis、Celery、Docker 写成了当前架构。仓库里没有这些东西。正在跑的产品是单用户的三页签应用：分析对话、任务清单、链式诊断，外加一份 JSON 存档。规则引擎、贝叶斯评估、蒙特卡洛模拟都写在根目录，FastAPI 只在 `/api/ideas` 上接了其中一条内存流水线，页面没有调用它。
 
-## 目录
-
-1. [项目概述](#1-项目概述)
-2. [系统架构](#2-系统架构)
-3. [已完成模块](#3-已完成模块)
-4. [待开发功能](#4-待开发功能)
-5. [数据结构定义](#5-数据结构定义)
-6. [API设计规范](#6-api设计规范)
-7. [开发路线图](#7-开发路线图)
-8. [技术栈](#8-技术栈)
+v3 的工作是把这两条轨道收成一个 `Project` 聚合，让规则引擎成为 LLM 结果上的确定性交验，让执行数据能回写链式诊断。
 
 ---
 
-## 1. 项目概述
+## 1. 产品范围
 
-### 1.1 愿景
+一个本地用户，同时只编辑一个项目，可以保存多个项目。
 
-将任何"想法"通过严格的形式化验证、智能评估、路径规划、执行追踪，最终转化为"现实"。
-
-### 1.2 核心流程
+主路径固定为六步，每一步都有落盘后的对象，刷新页面可以回到同一步：
 
 ```
-想法 ──▶ 验证 ──▶ 澄清 ──▶ 分解 ──▶ 路径 ──▶ 执行 ──▶ 反馈 ──▶ 现实
-  │        │        │        │        │        │        │
-  │        │        │        │        │        │        │
-  ▼        ▼        ▼        ▼        ▼        ▼        ▼
-f(x)=T  类型检查  精确规格  任务树   最优序列  状态机   学习器   x=a
+录入 → 命题澄清 → 规则校验 → 任务规划 → 执行回写 → 链式诊断
 ```
 
-### 1.3 理论基础
+三个页签保持不变：分析、任务、诊断。它们读同一个 `Project`，不再各持一份 React state。
 
-```
-维特根斯坦形式化:
-├── 对象 (Gegenstand)    := 值域 V 中的元素
-├── 事态 (Sachverhalt)   := n元函项 f: V^n → {T,F}
-├── 事实 (Tatsache)      := 饱和且值为T的实例
-├── 世界 (Welt)          := 所有事实的集合
-├── 命题 (Satz)          := 事态的逻辑图像
-└── 哲学                  := 类型检查器（不生产命题，验证命题）
+适合继续服务的人：要决定一个想法做不做、并把它拆到能动手的人。创业者、独立开发者、给自己排计划的人。
 
-系统映射:
-├── 想法 = 待解方程
-├── 目标 = 期望状态 f(x) = T
-├── 现实 = 方程的解 x = a
-├── 验证 = 类型检查
-├── 规划 = 求解路径
-└── 执行 = 求解过程
-```
+## 2. 代码里已经成立的事实
 
----
+这些是设计必须接着用的，不另起一套。
 
-## 2. 系统架构
+| 事实 | 位置 | v3 里的角色 |
+|---|---|---|
+| 命题对话：阶段 `initial → proposition → variables → verification → complete`，输出 `(P ∧ A) → Q` | `backend/app/core/llm_service.py` 的 `deep_analyze` | 澄清阶段的唯一对话引擎 |
+| OpenAI 兼容 LLM 客户端，页面可切换智谱 / DeepSeek / OpenAI / Moonshot / 通义 / 自定义 | 同文件 + `routes.py` 的 `/api/llm/config` | 唯一的出站 LLM 客户端 |
+| 链式五态与五操作，以及从命题完成度推导路径状态 | `backend/app/core/chain_thinking.py` | 诊断的事实层；LLM 只写叙述 |
+| 六维规则校验：结构、类型、完整、可解、信息、自洽 | `navigator.py` 的 `ValidationEngine` | 规划前的第二道门，不依赖 LLM |
+| 关键路径、最早/最晚时间 | `navigator.py` 的 `PathOptimizer` | 吃规范化之后的任务图 |
+| 蒙特卡洛工期分布 | `ml_engine.py` 的 `MonteCarloProgressSimulator` | 规划结果上的可选模拟 |
+| 三页签界面、设置弹层、PDF 导出 | `frontend/src/components/IdeaNavigator/index.jsx` | 保留交互，改为读写 `Project` |
+| 开发代理 `/api` → `localhost:8000`，超时 180 秒 | `frontend/vite.config.js` | 保持 |
+| 桌面壳：pywebview + uvicorn `127.0.0.1:18900` | `desktop.py` | 保持，数据文件跟随后端目录 |
 
-### 2.1 整体架构图
+根目录的 `llm_service.py` 与 `llm_*_engine.py` 面向 Claude / OpenAI 两个专用客户端，`requirements.txt` 没有对应 SDK，FastAPI 没有引用它们。v3 不把这条线接进请求路径。其中有价值的提示词（六维语义验证、MECE 分解、执行建议、经验提取）在第 4 阶段迁进 `backend/app/core/llm_service.py`，迁完后根目录这些文件退出运行时。
 
-```
-┌─────────────────────────────────────────────────────────────────────────────┐
-│                         想法导航系统 (IRNS v2.0)                             │
-├─────────────────────────────────────────────────────────────────────────────┤
-│                                                                             │
-│  ┌─────────────────────────────────────────────────────────────────────┐   │
-│  │                         用户界面层 (UI Layer)                        │   │
-│  │  ┌──────────┐ ┌──────────┐ ┌──────────┐ ┌──────────┐ ┌──────────┐  │   │
-│  │  │ 输入面板 │ │ 验证面板 │ │ 规划面板 │ │ 执行面板 │ │ 反馈面板 │  │   │
-│  │  └──────────┘ └──────────┘ └──────────┘ └──────────┘ └──────────┘  │   │
-│  │  ┌──────────────────────────────────────────────────────────────┐  │   │
-│  │  │                    可视化仪表盘 (Dashboard)                   │  │   │
-│  │  │  仪表盘 | 甘特图 | 风险矩阵 | 分布图 | 进度追踪 | 对比分析   │  │   │
-│  │  └──────────────────────────────────────────────────────────────┘  │   │
-│  └─────────────────────────────────────────────────────────────────────┘   │
-│                                      │                                      │
-│                                      ▼                                      │
-│  ┌─────────────────────────────────────────────────────────────────────┐   │
-│  │                         核心引擎层 (Core Engine)                     │   │
-│  │                                                                     │   │
-│  │  ┌───────────────┐  ┌───────────────┐  ┌───────────────┐           │   │
-│  │  │  验证引擎     │  │  评估引擎     │  │  规划引擎     │           │   │
-│  │  │  Validator    │  │  Assessor     │  │  Planner      │           │   │
-│  │  │               │  │               │  │               │           │   │
-│  │  │ - 类型检查    │  │ - 贝叶斯评估  │  │ - 任务分解    │           │   │
-│  │  │ - 完整性检查  │  │ - 蒙特卡洛    │  │ - 拓扑排序    │           │   │
-│  │  │ - 可解性检查  │  │ - 因子分析    │  │ - 关键路径    │           │   │
-│  │  └───────────────┘  └───────────────┘  └───────────────┘           │   │
-│  │                                                                     │   │
-│  │  ┌───────────────┐  ┌───────────────┐  ┌───────────────┐           │   │
-│  │  │  执行引擎     │  │  反馈引擎     │  │  建议引擎     │           │   │
-│  │  │  Executor     │  │  Feedback     │  │  Advisor      │           │   │
-│  │  │               │  │               │  │               │           │   │
-│  │  │ - 状态机      │  │ - 差异分析    │  │ - 纠正建议    │           │   │
-│  │  │ - 进度追踪    │  │ - 模型更新    │  │ - 风险预警    │           │   │
-│  │  │ - 阻塞检测    │  │ - 学习提取    │  │ - 优化推荐    │           │   │
-│  │  └───────────────┘  └───────────────┘  └───────────────┘           │   │
-│  │                                                                     │   │
-│  └─────────────────────────────────────────────────────────────────────┘   │
-│                                      │                                      │
-│                                      ▼                                      │
-│  ┌─────────────────────────────────────────────────────────────────────┐   │
-│  │                         智能层 (Intelligence Layer)                  │   │
-│  │                                                                     │   │
-│  │  ┌───────────────┐  ┌───────────────┐  ┌───────────────┐           │   │
-│  │  │  大数据对比   │  │  预测模型     │  │  知识图谱     │           │   │
-│  │  │  Comparator   │  │  Predictor    │  │  KnowledgeGraph│          │   │
-│  │  │               │  │               │  │               │           │   │
-│  │  │ - 历史项目库  │  │ - 成功预测    │  │ - 领域知识    │           │   │
-│  │  │ - 相似度匹配  │  │ - 时间预测    │  │ - 最佳实践    │           │   │
-│  │  │ - 基准对比    │  │ - 风险预测    │  │ - 失败模式    │           │   │
-│  │  └───────────────┘  └───────────────┘  └───────────────┘           │   │
-│  │                                                                     │   │
-│  └─────────────────────────────────────────────────────────────────────┘   │
-│                                      │                                      │
-│                                      ▼                                      │
-│  ┌─────────────────────────────────────────────────────────────────────┐   │
-│  │                         数据层 (Data Layer)                          │   │
-│  │                                                                     │   │
-│  │  ┌───────────────┐  ┌───────────────┐  ┌───────────────┐           │   │
-│  │  │  项目数据库   │  │  历史数据库   │  │  知识库       │           │   │
-│  │  │  ProjectDB    │  │  HistoryDB    │  │  KnowledgeBase│           │   │
-│  │  └───────────────┘  └───────────────┘  └───────────────┘           │   │
-│  │                                                                     │   │
-│  └─────────────────────────────────────────────────────────────────────┘   │
-│                                                                             │
-└─────────────────────────────────────────────────────────────────────────────┘
+`/api/ideas` 使用进程内的 `IdeaNavigator()`。任务分解是写死的四段模板（验证、准备、交付、迭代），和页面上 LLM 生成的任务不是同一种形状。这条路由在第 1 阶段标为兼容层，页面切到 `/api/projects` 之后删除。
+
+## 3. 必须先合上的断裂
+
+| # | 断裂 | 后果 | v3 的合拢方式 |
+|---|---|---|---|
+| 1 | 内存中的 `Idea` 与前端 state + JSON 快照各存一份 | 规则引擎的进度和页面进度对不上 | 只有 `Project` |
+| 2 | 两套 LLM 客户端 | 根目录引擎无法被当前后端调用 | 只保留 `app.core.llm_service.LLMService` |
+| 3 | 规则分解产出固定四任务，LLM 分解产出另一套字段 | `PathOptimizer` 吃不到页面上的任务 | LLM 负责拆解，归一化成 `TaskNode` 后再做关键路径 |
+| 4 | 进度只活在组件 state，手动保存才写 JSON | 刷新丢失未保存进度 | 每次回合和进度变更后自动保存 |
+| 5 | `pledge` / `identify` 在映射函数里恒为 `not_done` | 诊断在执行之后仍显示没有沉淀 | 事实层读取已完成任务、实际工时和「下一资源」 |
+| 6 | `/api/llm/answer-followup` 没有调用方，回答仍走整段 `deep-analyze` | 追问接口是死代码 | 收成 `POST /projects/{id}/turns` |
+| 7 | API Key 只写在进程内存 | 重启后端就要重新配置 | 写入 `backend/data/settings.json`，接口不回传明文 |
+| 8 | `frontend/src/api/client.js` 只封装没人用的 `/api/ideas` | 页面到处直接 `fetch` | 客户端只谈 `Project` |
+| 9 | `IdeaStatus` 没有命题阶段和诊断阶段 | 状态机描述的不是用户看到的流程 | 换成下面的 `ProjectStatus` |
+
+## 4. 聚合根
+
+一个项目是一次想法从录入到执行的全部状态。消息、命题、校验、任务、路径、诊断都挂在它下面。
+
+```text
+Project
+  id                  8 位短 id，与现有 JSON 兼容
+  name                展示名，默认识别自 raw_idea 前 24 字
+  raw_idea            用户第一句想法，后续追问不覆盖它
+  status              ProjectStatus
+  proposition         Proposition | null
+  validation          ValidationReport | null
+  tasks               TaskNode[]          扁平列表，用 parent_id 表示子任务
+  path                ExecutionPath | null
+  chain               ChainView | null
+  messages            Message[]
+  created_at / updated_at
 ```
 
-### 2.2 模块依赖图
+LLM 配置不属于项目。项目 JSON 和数据库行里不出现 API Key。
 
-```
-                    ┌──────────────┐
-                    │   用户输入   │
-                    └──────┬───────┘
-                           │
-                           ▼
-                    ┌──────────────┐
-                    │   验证引擎   │
-                    └──────┬───────┘
-                           │
-              ┌────────────┼────────────┐
-              ▼            ▼            ▼
-        ┌──────────┐ ┌──────────┐ ┌──────────┐
-        │ 评估引擎 │ │ 大数据   │ │ 知识图谱 │
-        │          │ │ 对比引擎 │ │          │
-        └────┬─────┘ └────┬─────┘ └────┬─────┘
-             │            │            │
-             └────────────┼────────────┘
-                          ▼
-                    ┌──────────────┐
-                    │   规划引擎   │
-                    └──────┬───────┘
-                           │
-                           ▼
-                    ┌──────────────┐
-                    │   执行引擎   │◀────────┐
-                    └──────┬───────┘         │
-                           │                 │
-              ┌────────────┼────────────┐    │
-              ▼            ▼            ▼    │
-        ┌──────────┐ ┌──────────┐ ┌─────────┴┐
-        │ 进度追踪 │ │ 反馈引擎 │ │ 建议引擎 │
-        └──────────┘ └──────────┘ └──────────┘
+### 4.1 状态
+
+```text
+intake → clarifying → proposition_ready → planned → executing → completed
+                 ↘ dissolved
+        任意非终态 → paused → 回到 paused 之前的状态
 ```
 
----
+| 状态 | 进入条件 |
+|---|---|
+| `intake` | 刚创建，还没有模型回复 |
+| `clarifying` | 至少一轮命题分析，`stage != complete` |
+| `proposition_ready` | 模型给出 `stage=complete` 且 `is_verifiable=true`，并且规则校验不是 `fail` |
+| `dissolved` | 规则校验命题类型为 `unsolvable`，或用户明确放弃 |
+| `planned` | 已生成规范化任务图和关键路径 |
+| `executing` | 任一任务 `progress > 0` |
+| `completed` | 全部叶子任务完成 |
+| `paused` | 用户暂停；恢复时回到进入暂停前的状态 |
 
-## 3. 已完成模块
+生成计划的门有两道，两道都过才从 `clarifying` 进入可规划：
 
-### 3.1 核心引擎 (core/navigator.py)
+1. 模型自称 `stage=complete` 且 `is_verifiable=true`（现有按钮条件）。
+2. `ValidationEngine` 对 `formal_proposition`（没有则用 `raw_idea`）的总结果不是 `fail`。
 
-```python
-# 已实现的类
-class ValidationEngine:
-    """验证引擎 - 6项类型检查"""
-    def validate(idea: Idea) -> ValidationReport
-    def _check_structure(text) -> ValidationCheck      # 结构检查
-    def _check_types(text) -> ValidationCheck          # 类型检查
-    def _check_completeness(text) -> ValidationCheck   # 完整性检查
-    def _check_solvability(text) -> ValidationCheck    # 可解性检查
-    def _check_information(text) -> ValidationCheck    # 信息量检查
-    def _check_consistency(text) -> ValidationCheck    # 自洽性检查
+总结果为 `warning` 时允许规划，界面标出警告项。总结果为 `fail` 时默认停住，提供一次显式覆盖「仍要规划」，覆盖写入 `validation.overridden=true`。
 
-class FeasibilityAssessor:
-    """可行性评估器 - 贝叶斯模型"""
-    def assess(idea: Idea) -> Tuple[float, float, Dict]
-    
-class DecompositionEngine:
-    """任务分解器"""
-    def decompose(spec: Specification) -> List[Task]
+### 4.2 命题
 
-class PathOptimizer:
-    """路径优化器 - 图论方法"""
-    def optimize(tasks: List[Task]) -> ExecutionPath
-    def _topological_sort(tasks) -> List[Task]
-    def _find_critical_path(tasks) -> List[str]
+沿用 `deep_analyze` 已经稳定的 JSON，收成类型，解析失败时不推进状态。
 
-class ExecutionTracker:
-    """执行追踪器 - 状态机"""
-    def start_task(task_id: str) -> bool
-    def update_progress(task_id: str, progress: float) -> bool
-    def complete_task(task_id: str, actual_hours: float) -> bool
-    def get_status() -> Dict
-
-class IdeaNavigator:
-    """统一入口"""
-    def create_idea(raw_text: str) -> Idea
-    def validate(idea_id: str) -> ValidationReport
-    def clarify(idea_id: str, specification: Specification) -> float
-    def decompose_and_plan(idea_id: str) -> ExecutionPath
-    def get_tracker(idea_id: str) -> ExecutionTracker
+```text
+Proposition
+  stage                 initial | proposition | variables | verification | complete
+  stage_name            中文阶段名
+  progress              0–100
+  core_intent
+  P, A, Q               string[]
+  variables             { name, current_value, target_value, measurable }[]
+  verification_method
+  formal_proposition
+  missing_elements      string[]
+  next_question         { question, purpose, expected_type } | null
+  is_computable
+  is_verifiable
+  guidance_message
 ```
 
-### 3.2 智能增强模块 (core/ml_engine.py)
+`expected_type` 保持：`condition | action | outcome | metric | verification`。
 
-```python
-# 已实现的类
-class BayesianFeasibilityModel:
-    """贝叶斯可行性模型"""
-    def compute_features(idea_data: Dict) -> Dict[str, float]
-    def compute_posterior(features: Dict) -> Tuple[float, float, Dict]
-    def update_from_outcome(features: Dict, success: bool)
+### 4.3 任务节点
 
-class MonteCarloProgressSimulator:
-    """蒙特卡洛模拟器"""
-    def simulate(tasks: List[Dict], n: int) -> Dict
-    def generate_confidence_cone(tasks: List[Dict]) -> Dict
+LLM 可以返回宽松字段。写入 `Project` 之前必须经过 `normalize_tasks`：
 
-class RiskPredictor:
-    """风险预测模型"""
-    def predict_task_risk(task: Dict) -> Dict
-    def predict_project_risk(tasks: List[Dict]) -> Dict
+- `id` 赋为 `T1…Tn`；子任务为 `T3.1`。
+- `estimated_hours` 缺失时记 4，并在任务上标 `estimate_defaulted`。
+- `risk_level` 缺失时记 0.4。
+- `dependencies` 里的名字解析成 id；解析失败的边丢掉，记入 `path.warnings`。
+- 出现环时删掉形成环的最后一条边，记入 `path.warnings`。
+- 没有任何依赖且任务数大于 1 时，按返回顺序串成链，避免关键路径退化为全并行。
 
-class HistoricalLearner:
-    """历史学习器"""
-    def add_project(project: Dict)
-    def adjust_estimate(raw_estimate: float) -> Dict
-    def get_similar_projects(new_project: Dict, n: int) -> List[Dict]
-
-class VisualizationDataGenerator:
-    """可视化数据生成器"""
-    def generate_gantt_data(tasks: List[Dict]) -> List[Dict]
-    def generate_risk_heatmap(tasks: List[Dict]) -> Dict
-    def generate_progress_chart(execution_log: List[Dict]) -> Dict
+```text
+TaskNode
+  id, parent_id
+  name, description
+  phase                  可选，LLM 给了就留
+  estimated_hours, actual_hours
+  progress               0–1
+  status                 pending | in_progress | completed | cancelled
+  dependencies           string[]     同级任务 id
+  risk_level             0–1
+  criteria, outputs      string
+  estimate_defaulted     bool
 ```
 
-### 3.3 前端组件 (ui/)
+`ExecutionPath` 由 `PathOptimizer` 计算：`critical_path`、`total_duration`、`earliest_start/finish`、`latest_start/finish`、`slack`、`risks`、`warnings`。蒙特卡洛在同一响应里给出 `p10 / p50 / p90` 工期，模拟次数 500，与现在 `/api/ideas/{id}/decompose` 的做法一致。输入用规范化后的 `estimated_hours` 和 `risk_level`。
 
-```javascript
-// 已实现的组件
-- IdeaNavigatorSystem.jsx      // 完整交互应用
-- IdeaNavigatorDashboard.jsx   // 仪表盘组件
-- IdeaNavigatorApp.jsx         // 简化版应用
+### 4.4 链式诊断：事实与叙述分开
 
-// 已实现的可视化组件
-- GaugeChart                   // 圆环仪表盘
-- MiniBar                      // 迷你柱状图
-- DistributionChart            // 分布直方图
-- GanttChart                   // 甘特图
-- RiskMatrix                   // 风险矩阵
-- StepIndicator                // 步骤指示器
+现在的 `map_navigator_to_chain` 在命题层面推断确权、定价、变现，然后把质押和识别写成 `not_done`。LLM 诊断又可以返回另一个 `current_state`，两边会打架。
+
+v3 把链式视图拆成两层：
+
+```text
+ChainView
+  facts        ChainFacts     纯函数，可单测，LLM 不得改写
+  narrative    ChainNarrative | null    模型写的诊断、权力归因、处方
 ```
 
----
+`derive_chain_facts(project)` 的判定：
 
-## 4. 待开发功能
+| 操作 | not_done | partial | done |
+|---|---|---|---|
+| 确权 certify | P、Q 都空 | P / A / Q 至少一项非空，但三项未齐 | P、A、Q 都非空 |
+| 定价 price | 没有变量 | 有变量，可衡量的少于 2 个，或缺少目标值 | 至少 2 个变量 `measurable=true` 且有 `target_value` |
+| 变现 monetize | 不可验证 | 可验证或可计算，但没有开工任务 | `is_verifiable` 且 `verification_method` 非空，并且至少一个任务 `progress>0` |
+| 质押 pledge | 没有已完成任务 | 有完成任务，但没有实际工时或复盘笔记 | 至少一个完成任务带 `actual_hours>0`，且项目有一条 `lesson` |
+| 识别 identify | 质押未完成 | 质押为 partial，或 `next_resource` 为空 | 质押为 done，且 `next_resource` 非空 |
 
-### 4.1 大数据对比功能 (Comparator)
+`current_state` 取第一条尚未 `done` 的操作的起点态：确权未完成停在资源，定价未完成停在资产，以此类推。五态都 done 时停在资质。跳步检测沿用 `detect_skips`：前面的操作不是 `done`，后面的操作却是 `done` 或 `partial`。
 
-**目标**: 将当前想法/项目与历史数据库中的相似项目进行对比，提供基准参考。
+`ChainNarrative` 保持现有提示词的 JSON：`diagnosis`、`power_map`、`skips_analysis`、`prescription`、`risks`、`verification`。提示词里增加一句硬约束：当前态、路径状态、跳步、第一卡点以传入的 `facts` 为准，叙述只解释它们。若模型返回了与 facts 冲突的 `current_state`，服务端丢弃模型的那几个字段。
 
-```python
-class BigDataComparator:
-    """
-    大数据对比引擎
-    
-    功能:
-    1. 相似项目匹配 - 基于多维特征向量的相似度计算
-    2. 基准对比 - 与行业/领域基准数据对比
-    3. 成功/失败模式识别 - 从历史数据中提取模式
-    4. 统计分析 - 提供统计置信区间
-    """
-    
-    def __init__(self, database: ProjectDatabase):
-        self.db = database
-        self.feature_extractor = FeatureExtractor()
-        self.similarity_model = SimilarityModel()
-    
-    def find_similar_projects(self, idea: Idea, n: int = 10) -> List[SimilarProject]:
-        """
-        找到相似的历史项目
-        
-        算法:
-        1. 提取当前想法的特征向量
-        2. 在向量空间中进行KNN搜索
-        3. 返回最相似的n个项目及相似度分数
-        
-        特征维度:
-        - 领域/行业 (one-hot)
-        - 规模 (预算、时长、团队)
-        - 复杂度 (任务数、依赖深度)
-        - 风险特征
-        - 目标类型
-        """
-        pass
-    
-    def compare_with_benchmark(self, idea: Idea, domain: str) -> BenchmarkReport:
-        """
-        与领域基准对比
-        
-        返回:
-        - 成功率对比 (当前预测 vs 领域平均)
-        - 时间对比 (预估时长 vs 领域平均)
-        - 资源对比 (预算 vs 领域平均)
-        - 风险对比 (风险分布 vs 领域平均)
-        """
-        pass
-    
-    def identify_patterns(self, idea: Idea) -> PatternAnalysis:
-        """
-        识别成功/失败模式
-        
-        返回:
-        - 匹配的成功模式
-        - 匹配的失败模式
-        - 建议的规避措施
-        """
-        pass
-    
-    def get_statistics(self, idea: Idea) -> StatisticalAnalysis:
-        """
-        统计分析
-        
-        返回:
-        - 成功概率置信区间
-        - 时长分布
-        - 关键风险因素排名
-        """
-        pass
+项目上另外两个与识别有关的字段：
 
-
-class FeatureExtractor:
-    """特征提取器"""
-    
-    def extract(self, idea: Idea) -> np.ndarray:
-        """
-        提取想法的特征向量
-        
-        特征组成:
-        1. 文本特征 (TF-IDF / Embedding)
-        2. 结构特征 (任务数、依赖关系)
-        3. 数值特征 (预算、时长)
-        4. 类别特征 (领域、类型)
-        """
-        pass
-
-
-class SimilarityModel:
-    """相似度模型"""
-    
-    def compute_similarity(self, vec1: np.ndarray, vec2: np.ndarray) -> float:
-        """
-        计算相似度
-        
-        方法:
-        - 余弦相似度
-        - 欧氏距离
-        - 加权组合
-        """
-        pass
-    
-    def build_index(self, projects: List[Project]):
-        """构建向量索引 (使用FAISS或Annoy)"""
-        pass
+```text
+lesson          string    用户在完成任务或诊断页写下的复盘
+next_resource   string    下一轮要识别的新资源；空着则识别保持未完成
 ```
 
-**数据库设计**:
+### 4.5 消息
+
+```text
+Message
+  id, role          user | assistant
+  kind              text | proposition | tasks | error
+  content           纯文本；结构化消息可为空
+  payload           命题或任务快照，便于重绘历史气泡
+  created_at
+```
+
+## 5. 引擎契约
+
+每个引擎是纯函数或无共享可变状态的对象。编排在 `ProjectService`，路由不直接拼提示词。
+
+| 引擎 | 输入 | 输出 | 是否调用模型 | 失败时 |
+|---|---|---|---|---|
+| `PropositionEngine` | raw_idea + 历史问答 | `Proposition` | 是，temperature 0.4 | JSON 解析失败则不写 proposition，消息记为 error |
+| `ValidationEngine` | formal_proposition 或 raw_idea | 六维报告 | 否 | 无网络依赖 |
+| `TaskNormalizer` | LLM 任务数组 | `TaskNode[]` + warnings | 否 | 空数组视为规划失败 |
+| `PathOptimizer` | `TaskNode[]` | `ExecutionPath` | 否 | 环已在归一化阶段拆掉 |
+| `MonteCarloProgressSimulator` | 任务工时与风险 | p10/p50/p90 | 否 | 模拟失败不影响任务本身 |
+| `ChainFacts` | 整个 Project | `ChainFacts` | 否 | 总是可算 |
+| `ChainNarrative` | idea 文本 + facts + 任务摘要 | `ChainNarrative` | 是 | facts 仍返回，narrative 标 error |
+| `AdviceEngine` | 单个任务 + 可选 blocker + facts | 建议文本 | 是 | 第 4 阶段才接到页面 |
+
+规划的一次调用顺序：`decompose`（现有提示词）→ `normalize_tasks` → `PathOptimizer.optimize` → 蒙特卡洛。三步在同一个请求里完成，只落盘一次。
+
+## 6. HTTP API
+
+前缀 `/api`。新资源是 `/projects`。旧的 `/api/project/save|list|load|delete` 在第 1 阶段改成这些方法的薄包装，请求体字段保持页面现在提交的形状，避免界面和存储一起改。
+
+### 6.1 项目
+
+| 方法 | 路径 | 行为 |
+|---|---|---|
+| POST | `/projects` | body `{ raw_idea, name? }`，创建 `intake` 项目并返回完整对象 |
+| GET | `/projects` | 列表：id、name、status、idea 前 60 字、任务数、是否已有诊断、更新时间 |
+| GET | `/projects/{id}` | 完整聚合 |
+| PATCH | `/projects/{id}` | 改 name、lesson、next_resource、paused |
+| DELETE | `/projects/{id}` | 删除项目及其任务、消息 |
+
+### 6.2 回合与规划
+
+| 方法 | 路径 | 行为 |
+|---|---|---|
+| POST | `/projects/{id}/turns` | body `{ text }`。第一句写入 `raw_idea`。服务端带历史调用命题引擎，追加两条消息，跑规则校验，更新 status，保存，返回项目 |
+| POST | `/projects/{id}/validate` | 只重跑六维校验 |
+| POST | `/projects/{id}/plan` | 生成任务图。未就绪且未带 `override=true` 时返回 409 |
+| POST | `/projects/{id}/tasks/{taskId}/expand` | 子任务写回，`parent_id` 指向该任务 |
+| PATCH | `/projects/{id}/tasks/{taskId}` | body `{ progress, actual_hours?, notes? }`。进度大于 0 且未开始则标 `in_progress`；进度到 1 则完成。随后重算 `ChainFacts` 并保存 |
+
+### 6.3 诊断与建议
+
+| 方法 | 路径 | 行为 |
+|---|---|---|
+| POST | `/projects/{id}/diagnose` | 先算 facts，再请求叙述。body 可带 `{ mode: "auto" \| "manual", path_status?, current_state?, target_state? }`。manual 时 facts 以用户勾选为准，仍做跳步检测 |
+| POST | `/projects/{id}/advice` | 第 4 阶段。body `{ task_id, blocker? }` |
+
+`/llm/providers`、`/llm/status`、`/llm/config`、`/chain-thinking/framework` 保留。
+
+`POST /llm/config` 在连通性探测成功后，把 `api_key`、`base_url`、`model` 写入 `backend/data/settings.json`。`GET /llm/config` 继续只返回 `base_url`、`model`、`has_key`。进程内单例同时更新，当前会话不用重启。
+
+`/llm/deep-analyze`、`/llm/decompose`、`/llm/decompose-task`、`/chain-thinking/*`、`/project/*` 在第 1 阶段保留为包装，响应形状不变。第 2 阶段页面改走 `/projects` 后，这些包装返回 `Deprecation` 响应头，再过一版删除。`/api/ideas` 同样处理。
+
+### 6.4 错误
+
+| 情况 | HTTP | body.detail |
+|---|---|---|
+| 项目不存在 | 404 | 项目不存在 |
+| 未配置 Key | 400 | API Key 未配置 |
+| 命题 JSON 无法解析 | 502 | 模型返回无法解析为命题 |
+| 规划时命题未就绪且未覆盖 | 409 | 命题尚未通过校验 |
+| 上游超时或 4xx/5xx | 502 | 保留上游状态码在 `detail` 里 |
+
+LLM 调用超时与 Vite 代理一致，客户端 180 秒。同步 `httpx` 调用放在线程池里，避免堵住事件循环；这是实现备注，接口形状不变。
+
+## 7. 持久化
+
+单文件 SQLite：`backend/data/ideanavigator.db`。标准库 `sqlite3`，不引入 ORM。WAL 模式。
 
 ```sql
--- 历史项目表
 CREATE TABLE projects (
-    id UUID PRIMARY KEY,
-    name TEXT NOT NULL,
-    domain TEXT,
-    description TEXT,
-    
-    -- 规格
-    goal_state TEXT,
-    criteria JSONB,
-    constraints JSONB,
-    assumptions JSONB,
-    
-    -- 执行数据
-    estimated_hours FLOAT,
-    actual_hours FLOAT,
-    start_date TIMESTAMP,
-    end_date TIMESTAMP,
-    
-    -- 结果
-    success BOOLEAN,
-    success_score FLOAT,  -- 0-1
-    
-    -- 特征向量
-    feature_vector VECTOR(256),
-    
-    created_at TIMESTAMP DEFAULT NOW()
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  raw_idea TEXT NOT NULL,
+  status TEXT NOT NULL,
+  lesson TEXT NOT NULL DEFAULT '',
+  next_resource TEXT NOT NULL DEFAULT '',
+  proposition_json TEXT,
+  validation_json TEXT,
+  path_json TEXT,
+  chain_json TEXT,
+  paused_from TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
 );
 
--- 任务执行记录表
-CREATE TABLE task_records (
-    id UUID PRIMARY KEY,
-    project_id UUID REFERENCES projects(id),
-    task_name TEXT,
-    estimated_hours FLOAT,
-    actual_hours FLOAT,
-    risk_level FLOAT,
-    status TEXT,
-    delay_hours FLOAT,
-    created_at TIMESTAMP DEFAULT NOW()
+CREATE TABLE messages (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  role TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  content TEXT NOT NULL DEFAULT '',
+  payload_json TEXT,
+  created_at TEXT NOT NULL
 );
 
--- 领域基准表
-CREATE TABLE domain_benchmarks (
-    domain TEXT PRIMARY KEY,
-    avg_success_rate FLOAT,
-    avg_duration_hours FLOAT,
-    avg_budget FLOAT,
-    risk_distribution JSONB,
-    sample_size INT,
-    updated_at TIMESTAMP DEFAULT NOW()
-);
-```
-
-**UI组件**:
-
-```javascript
-// ComparisonPanel.jsx
-function ComparisonPanel({ idea, similarProjects, benchmark }) {
-  return (
-    <div>
-      {/* 相似项目卡片列表 */}
-      <SimilarProjectList projects={similarProjects} />
-      
-      {/* 基准对比雷达图 */}
-      <BenchmarkRadarChart idea={idea} benchmark={benchmark} />
-      
-      {/* 成功/失败模式匹配 */}
-      <PatternMatchDisplay patterns={patterns} />
-      
-      {/* 统计分析图表 */}
-      <StatisticalCharts statistics={statistics} />
-    </div>
-  );
-}
-```
-
----
-
-### 4.2 现实反馈功能 (Feedback Engine)
-
-**目标**: 收集执行过程中的实际数据，与预期对比，更新模型。
-
-```python
-class FeedbackEngine:
-    """
-    现实反馈引擎
-    
-    功能:
-    1. 数据收集 - 收集执行过程中的实际数据
-    2. 差异分析 - 预期vs实际的偏差分析
-    3. 模型更新 - 基于反馈更新预测模型
-    4. 学习提取 - 从结果中提取可复用的经验
-    """
-    
-    def __init__(self, bayesian_model: BayesianFeasibilityModel,
-                 learner: HistoricalLearner):
-        self.model = bayesian_model
-        self.learner = learner
-    
-    def record_actual(self, idea_id: str, task_id: str, data: ActualData):
-        """
-        记录实际执行数据
-        
-        ActualData:
-        - actual_hours: 实际耗时
-        - actual_cost: 实际成本
-        - quality_score: 质量评分
-        - blockers: 遇到的阻塞
-        - notes: 备注
-        """
-        pass
-    
-    def analyze_deviation(self, idea_id: str) -> DeviationReport:
-        """
-        分析偏差
-        
-        返回:
-        - 时间偏差: (actual - estimated) / estimated
-        - 成本偏差
-        - 进度偏差
-        - 风险实现情况
-        - 偏差原因分析 (基于模式匹配)
-        """
-        pass
-    
-    def update_models(self, idea_id: str, final_result: bool):
-        """
-        更新预测模型
-        
-        1. 更新贝叶斯先验
-        2. 更新特征权重
-        3. 更新估计偏差校正
-        4. 添加到历史数据库
-        """
-        pass
-    
-    def extract_lessons(self, idea_id: str) -> List[Lesson]:
-        """
-        提取经验教训
-        
-        返回:
-        - 成功因素
-        - 失败因素
-        - 可复用的模式
-        - 应避免的模式
-        """
-        pass
-
-
-@dataclass
-class ActualData:
-    task_id: str
-    actual_hours: float
-    actual_cost: Optional[float]
-    quality_score: Optional[float]
-    blockers: List[str]
-    notes: str
-    recorded_at: datetime
-
-
-@dataclass
-class DeviationReport:
-    time_deviation: float        # 正值表示超时
-    cost_deviation: float
-    schedule_deviation: float    # 进度偏差
-    risks_realized: List[str]    # 已发生的风险
-    deviation_causes: List[str]  # 偏差原因
-    severity: str                # low/medium/high/critical
-```
-
-**UI组件**:
-
-```javascript
-// FeedbackPanel.jsx
-function FeedbackPanel({ idea, tasks }) {
-  return (
-    <div>
-      {/* 实际数据输入表单 */}
-      <ActualDataForm onSubmit={handleSubmit} />
-      
-      {/* 预期vs实际对比图 */}
-      <ExpectedVsActualChart data={comparisonData} />
-      
-      {/* 偏差仪表盘 */}
-      <DeviationDashboard deviations={deviations} />
-      
-      {/* 经验教训展示 */}
-      <LessonsDisplay lessons={lessons} />
-    </div>
-  );
-}
-
-// ExpectedVsActualChart - 对比可视化
-function ExpectedVsActualChart({ data }) {
-  // 双柱状图: 预期 vs 实际
-  // 折线图: 累计偏差趋势
-  // 热力图: 各任务偏差程度
-}
-```
-
----
-
-### 4.3 及时纠正和建议功能 (Advisor Engine)
-
-**目标**: 实时监控执行状态，发现问题时提供纠正建议。
-
-```python
-class AdvisorEngine:
-    """
-    建议引擎
-    
-    功能:
-    1. 实时监控 - 监控执行状态，检测异常
-    2. 风险预警 - 提前预警可能的风险
-    3. 纠正建议 - 针对问题提供具体建议
-    4. 优化推荐 - 推荐更优的执行路径
-    """
-    
-    def __init__(self, knowledge_base: KnowledgeBase,
-                 predictor: RiskPredictor):
-        self.kb = knowledge_base
-        self.predictor = predictor
-        self.alert_thresholds = {
-            'time_deviation': 0.2,      # 20%超时预警
-            'cost_deviation': 0.15,
-            'risk_level': 0.6,
-            'progress_delay': 0.15
-        }
-    
-    def monitor(self, idea_id: str) -> List[Alert]:
-        """
-        实时监控
-        
-        检测项:
-        - 进度是否落后
-        - 时间是否超支
-        - 风险是否升级
-        - 依赖是否阻塞
-        - 资源是否不足
-        
-        返回活跃的警报列表
-        """
-        pass
-    
-    def generate_alerts(self, idea_id: str) -> List[Alert]:
-        """
-        生成预警
-        
-        预警类型:
-        - WARNING: 轻微偏差，需关注
-        - CAUTION: 中度偏差，需调整
-        - CRITICAL: 严重偏差，需立即行动
-        """
-        pass
-    
-    def suggest_correction(self, alert: Alert) -> List[Suggestion]:
-        """
-        生成纠正建议
-        
-        建议类型:
-        - REPLAN: 重新规划
-        - ADJUST: 调整估计
-        - ADD_RESOURCE: 增加资源
-        - REDUCE_SCOPE: 缩减范围
-        - PARALLELIZE: 并行化
-        - ESCALATE: 上报
-        """
-        pass
-    
-    def recommend_optimization(self, idea_id: str) -> List[Optimization]:
-        """
-        推荐优化
-        
-        优化方向:
-        - 缩短关键路径
-        - 降低风险暴露
-        - 提高资源利用率
-        - 改善任务分配
-        """
-        pass
-
-
-@dataclass
-class Alert:
-    id: str
-    type: str                    # warning/caution/critical
-    category: str                # time/cost/risk/progress/resource
-    message: str
-    details: Dict
-    suggested_actions: List[str]
-    created_at: datetime
-
-
-@dataclass 
-class Suggestion:
-    type: str
-    title: str
-    description: str
-    impact: str                  # 预期影响
-    effort: str                  # 实施难度
-    priority: int                # 优先级 1-5
-    steps: List[str]             # 具体步骤
-
-
-class KnowledgeBase:
-    """
-    知识库 - 存储最佳实践和失败模式
-    """
-    
-    def __init__(self):
-        self.best_practices = []
-        self.failure_patterns = []
-        self.correction_templates = {}
-    
-    def match_pattern(self, situation: Dict) -> List[Pattern]:
-        """匹配当前情况与已知模式"""
-        pass
-    
-    def get_best_practice(self, context: Dict) -> List[Practice]:
-        """获取相关的最佳实践"""
-        pass
-    
-    def get_correction_template(self, alert_type: str) -> CorrectionTemplate:
-        """获取纠正建议模板"""
-        pass
-```
-
-**UI组件**:
-
-```javascript
-// AdvisorPanel.jsx
-function AdvisorPanel({ idea, alerts, suggestions }) {
-  return (
-    <div>
-      {/* 实时警报栏 */}
-      <AlertBar alerts={alerts} />
-      
-      {/* 建议卡片列表 */}
-      <SuggestionCards suggestions={suggestions} />
-      
-      {/* 优化推荐 */}
-      <OptimizationRecommendations optimizations={optimizations} />
-      
-      {/* AI助手对话 */}
-      <AIAssistantChat onQuery={handleQuery} />
-    </div>
-  );
-}
-
-// AlertBar - 警报通知栏
-function AlertBar({ alerts }) {
-  // 按优先级排序
-  // 支持展开/折叠
-  // 支持一键处理
-}
-
-// SuggestionCards - 建议卡片
-function SuggestionCards({ suggestions }) {
-  // 显示建议标题、描述
-  // 显示影响和难度
-  // 提供"应用建议"按钮
-}
-```
-
----
-
-### 4.4 进度追踪和模拟功能 (Progress Tracker & Simulator)
-
-**目标**: 实时追踪进度，提供多场景模拟预测。
-
-```python
-class AdvancedProgressTracker:
-    """
-    高级进度追踪器
-    
-    功能:
-    1. 实时追踪 - 多维度进度追踪
-    2. 挣值分析 (EVM) - 项目管理经典方法
-    3. 燃尽图 - 敏捷管理可视化
-    4. 预测完成时间 - 基于当前速度预测
-    """
-    
-    def __init__(self, idea: Idea):
-        self.idea = idea
-        self.snapshots = []
-    
-    def track(self) -> ProgressSnapshot:
-        """
-        获取当前进度快照
-        
-        返回:
-        - 整体完成百分比
-        - 各任务进度
-        - 时间消耗
-        - 资源消耗
-        """
-        pass
-    
-    def earned_value_analysis(self) -> EVMMetrics:
-        """
-        挣值分析
-        
-        返回:
-        - PV (Planned Value): 计划价值
-        - EV (Earned Value): 挣值
-        - AC (Actual Cost): 实际成本
-        - SV (Schedule Variance): 进度偏差 = EV - PV
-        - CV (Cost Variance): 成本偏差 = EV - AC
-        - SPI (Schedule Performance Index): 进度绩效指数 = EV/PV
-        - CPI (Cost Performance Index): 成本绩效指数 = EV/AC
-        - EAC (Estimate at Completion): 完工估算
-        - ETC (Estimate to Complete): 完工尚需
-        """
-        pass
-    
-    def generate_burndown(self) -> BurndownData:
-        """
-        生成燃尽图数据
-        
-        返回:
-        - 理想燃尽线
-        - 实际燃尽线
-        - 预测燃尽线
-        """
-        pass
-    
-    def predict_completion(self) -> CompletionPrediction:
-        """
-        预测完成时间
-        
-        方法:
-        - 基于当前速度线性外推
-        - 基于历史模式加权
-        - 蒙特卡洛模拟
-        
-        返回:
-        - 最可能完成日期
-        - 90%置信区间
-        - 风险因素
-        """
-        pass
-
-
-@dataclass
-class EVMMetrics:
-    planned_value: float
-    earned_value: float
-    actual_cost: float
-    schedule_variance: float
-    cost_variance: float
-    spi: float  # Schedule Performance Index
-    cpi: float  # Cost Performance Index
-    eac: float  # Estimate at Completion
-    etc: float  # Estimate to Complete
-    interpretation: str  # 解读
-
-
-class ScenarioSimulator:
-    """
-    场景模拟器
-    
-    功能:
-    1. What-If 分析 - 假设不同条件下的结果
-    2. 敏感性分析 - 哪些因素影响最大
-    3. 蒙特卡洛模拟 - 随机模拟多种可能
-    4. 情景规划 - 乐观/基准/悲观场景
-    """
-    
-    def __init__(self, idea: Idea, mc_simulator: MonteCarloProgressSimulator):
-        self.idea = idea
-        self.mc = mc_simulator
-    
-    def what_if(self, changes: Dict) -> SimulationResult:
-        """
-        What-If 分析
-        
-        changes 示例:
-        {
-            'tasks.C1.estimated': 120,  # 增加20%时间
-            'tasks.D1.risk': 0.6,       # 风险升级
-            'add_resource': True         # 增加资源
-        }
-        
-        返回:
-        - 修改后的预测结果
-        - 与原计划的对比
-        """
-        pass
-    
-    def sensitivity_analysis(self) -> SensitivityReport:
-        """
-        敏感性分析
-        
-        返回:
-        - 各因素对成功概率的影响
-        - 各因素对时间的影响
-        - 龙卷风图数据
-        """
-        pass
-    
-    def scenario_planning(self) -> ScenarioComparison:
-        """
-        情景规划
-        
-        返回:
-        - 乐观场景 (P10): 一切顺利
-        - 基准场景 (P50): 正常情况
-        - 悲观场景 (P90): 遇到困难
-        
-        每个场景包含:
-        - 假设条件
-        - 预测结果
-        - 关键行动
-        """
-        pass
-    
-    def monte_carlo_simulation(self, n: int = 1000, 
-                               with_correlation: bool = True) -> MCResult:
-        """
-        高级蒙特卡洛模拟
-        
-        增强:
-        - 考虑任务间相关性
-        - 考虑风险事件
-        - 考虑学习曲线效应
-        
-        返回:
-        - 完成时间分布
-        - 成功概率分布
-        - 置信区间
-        - 关键风险因素
-        """
-        pass
-```
-
-**UI组件**:
-
-```javascript
-// ProgressTrackerPanel.jsx
-function ProgressTrackerPanel({ idea, tracker }) {
-  return (
-    <div>
-      {/* 整体进度仪表盘 */}
-      <OverallProgressDashboard progress={tracker.getProgress()} />
-      
-      {/* 挣值分析图表 */}
-      <EVMCharts metrics={tracker.getEVMMetrics()} />
-      
-      {/* 燃尽图 */}
-      <BurndownChart data={tracker.getBurndownData()} />
-      
-      {/* 完成时间预测 */}
-      <CompletionForecast prediction={tracker.getPrediction()} />
-    </div>
-  );
-}
-
-// SimulatorPanel.jsx
-function SimulatorPanel({ idea, simulator }) {
-  const [scenario, setScenario] = useState('baseline');
-  
-  return (
-    <div>
-      {/* What-If 控制面板 */}
-      <WhatIfControls onSimulate={handleSimulate} />
-      
-      {/* 敏感性分析龙卷风图 */}
-      <TornadoChart data={sensitivityData} />
-      
-      {/* 场景对比 */}
-      <ScenarioComparison scenarios={scenarios} />
-      
-      {/* 蒙特卡洛分布图 */}
-      <MonteCarloDistribution results={mcResults} />
-    </div>
-  );
-}
-
-// BurndownChart - 燃尽图
-function BurndownChart({ data }) {
-  // 显示:
-  // - 理想燃尽线 (灰色虚线)
-  // - 实际燃尽线 (蓝色实线)
-  // - 预测燃尽线 (橙色虚线)
-  // - 置信区间 (阴影区域)
-}
-
-// TornadoChart - 龙卷风图(敏感性分析)
-function TornadoChart({ data }) {
-  // 横向柱状图
-  // 显示各因素的影响范围
-  // 正负影响用不同颜色
-}
-```
-
----
-
-## 5. 数据结构定义
-
-### 5.1 核心数据结构
-
-```python
-from dataclasses import dataclass, field
-from typing import List, Dict, Optional, Any
-from datetime import datetime
-from enum import Enum
-import uuid
-
-
-class IdeaStatus(Enum):
-    DRAFT = "draft"
-    VALIDATING = "validating"
-    VALIDATED = "validated"
-    CLARIFYING = "clarifying"
-    CLARIFIED = "clarified"
-    DECOMPOSING = "decomposing"
-    DECOMPOSED = "decomposed"
-    PLANNING = "planning"
-    PLANNED = "planned"
-    EXECUTING = "executing"
-    COMPLETED = "completed"
-    FAILED = "failed"
-    DISSOLVED = "dissolved"
-    PAUSED = "paused"
-
-
-class TaskStatus(Enum):
-    PENDING = "pending"
-    READY = "ready"          # 依赖已满足，可开始
-    IN_PROGRESS = "in_progress"
-    BLOCKED = "blocked"
-    COMPLETED = "completed"
-    CANCELLED = "cancelled"
-
-
-class AlertLevel(Enum):
-    INFO = "info"
-    WARNING = "warning"
-    CAUTION = "caution"
-    CRITICAL = "critical"
-
-
-@dataclass
-class Idea:
-    """想法主体"""
-    id: str = field(default_factory=lambda: str(uuid.uuid4())[:8])
-    raw_text: str = ""
-    proposition_form: str = ""
-    status: IdeaStatus = IdeaStatus.DRAFT
-    
-    # Phase 1: 验证
-    validation_report: Optional['ValidationReport'] = None
-    
-    # Phase 2: 澄清
-    specification: Optional['Specification'] = None
-    
-    # Phase 3-4: 分解与路径
-    execution_path: Optional['ExecutionPath'] = None
-    
-    # Phase 5: 执行追踪
-    current_task_id: Optional[str] = None
-    execution_log: List[Dict] = field(default_factory=list)
-    
-    # Phase 6: 反馈
-    feedback_records: List['FeedbackRecord'] = field(default_factory=list)
-    lessons_learned: List[str] = field(default_factory=list)
-    
-    # 智能评估
-    feasibility_score: float = 0.5
-    confidence: float = 0.5
-    similar_projects: List['SimilarProject'] = field(default_factory=list)
-    
-    # 警报
-    active_alerts: List['Alert'] = field(default_factory=list)
-    
-    # 元数据
-    created_at: datetime = field(default_factory=datetime.now)
-    updated_at: datetime = field(default_factory=datetime.now)
-    completed_at: Optional[datetime] = None
-    
-    # 结果
-    final_success: Optional[bool] = None
-    final_score: Optional[float] = None
-
-
-@dataclass
-class Specification:
-    """精确规格"""
-    goal_state: str
-    success_criteria: List[Dict[str, Any]]
-    hard_constraints: List[str]
-    soft_constraints: List[str]
-    assumptions: List[Dict[str, Any]]
-    scope_in: List[str]
-    scope_out: List[str]
-    deadline: Optional[datetime] = None
-    budget: Optional[float] = None
-    resources: List[str] = field(default_factory=list)
-
-
-@dataclass
-class Task:
-    """任务"""
-    id: str
-    name: str
-    description: str
-    phase: str
-    
-    # 估计
-    estimated_hours: float
-    estimated_cost: float = 0
-    
-    # 实际
-    actual_hours: float = 0
-    actual_cost: float = 0
-    
-    # 状态
-    status: TaskStatus = TaskStatus.PENDING
-    progress: float = 0.0
-    
-    # 依赖
-    dependencies: List[str] = field(default_factory=list)
-    
-    # 风险
-    risk_level: float = 0.5
-    risk_factors: List[str] = field(default_factory=list)
-    
-    # 标记
-    is_critical: bool = False
-    is_milestone: bool = False
-    
-    # 时间
-    started_at: Optional[datetime] = None
-    completed_at: Optional[datetime] = None
-    due_date: Optional[datetime] = None
-    
-    # 阻塞
-    blockers: List[str] = field(default_factory=list)
-    
-    # 输入输出
-    inputs: List[str] = field(default_factory=list)
-    outputs: List[str] = field(default_factory=list)
-    criteria: str = ""
-
-
-@dataclass
-class ExecutionPath:
-    """执行路径"""
-    tasks: List[Task]
-    milestones: List['Milestone']
-    critical_path: List[str]
-    total_duration: float
-    total_cost: float
-    risks: List[Dict[str, Any]]
-    
-    # 图结构
-    adjacency_list: Dict[str, List[str]] = field(default_factory=dict)
-    
-    # 时间计算
-    earliest_start: Dict[str, float] = field(default_factory=dict)
-    earliest_finish: Dict[str, float] = field(default_factory=dict)
-    latest_start: Dict[str, float] = field(default_factory=dict)
-    latest_finish: Dict[str, float] = field(default_factory=dict)
-    slack: Dict[str, float] = field(default_factory=dict)
-
-
-@dataclass
-class Milestone:
-    """里程碑"""
-    id: str
-    name: str
-    description: str
-    target_date: datetime
-    criteria: str
-    tasks: List[str]
-    status: str = "pending"
-    achieved_date: Optional[datetime] = None
-
-
-@dataclass
-class ValidationReport:
-    """验证报告"""
-    checks: List['ValidationCheck']
-    overall_result: str  # pass/warning/fail
-    proposition_type: str  # contingent/tautology/contradiction/nonsense/unsolvable
-    suggestions: List[str]
-    score: float
-    timestamp: datetime = field(default_factory=datetime.now)
-
-
-@dataclass
-class ValidationCheck:
-    """单项验证检查"""
-    name: str
-    code: str
-    result: str  # pass/warning/fail
-    message: str
-    details: Dict[str, Any] = field(default_factory=dict)
-
-
-@dataclass
-class FeedbackRecord:
-    """反馈记录"""
-    id: str
-    task_id: str
-    recorded_at: datetime
-    
-    # 实际数据
-    actual_hours: float
-    actual_cost: Optional[float]
-    quality_score: Optional[float]
-    
-    # 偏差
-    time_deviation: float
-    cost_deviation: Optional[float]
-    
-    # 问题
-    blockers_encountered: List[str]
-    risks_realized: List[str]
-    
-    # 备注
-    notes: str
-
-
-@dataclass
-class Alert:
-    """警报"""
-    id: str
-    level: AlertLevel
-    category: str  # time/cost/risk/progress/resource/dependency
-    title: str
-    message: str
-    details: Dict[str, Any]
-    suggested_actions: List[str]
-    
-    # 状态
-    is_active: bool = True
-    acknowledged: bool = False
-    resolved: bool = False
-    
-    # 时间
-    created_at: datetime = field(default_factory=datetime.now)
-    acknowledged_at: Optional[datetime] = None
-    resolved_at: Optional[datetime] = None
-
-
-@dataclass
-class SimilarProject:
-    """相似项目"""
-    project_id: str
-    name: str
-    similarity_score: float
-    domain: str
-    
-    # 结果
-    success: bool
-    success_score: float
-    
-    # 数据
-    estimated_hours: float
-    actual_hours: float
-    time_deviation: float
-    
-    # 关键因素
-    success_factors: List[str]
-    failure_factors: List[str]
-
-
-@dataclass
-class Suggestion:
-    """建议"""
-    id: str
-    type: str  # replan/adjust/add_resource/reduce_scope/parallelize/escalate
-    priority: int  # 1-5
-    title: str
-    description: str
-    
-    # 影响
-    expected_impact: str
-    implementation_effort: str
-    
-    # 步骤
-    steps: List[str]
-    
-    # 状态
-    applied: bool = False
-    applied_at: Optional[datetime] = None
-
-
-@dataclass
-class EVMMetrics:
-    """挣值分析指标"""
-    # 基础指标
-    planned_value: float      # PV
-    earned_value: float       # EV
-    actual_cost: float        # AC
-    
-    # 偏差
-    schedule_variance: float  # SV = EV - PV
-    cost_variance: float      # CV = EV - AC
-    
-    # 绩效指数
-    spi: float               # SPI = EV / PV
-    cpi: float               # CPI = EV / AC
-    
-    # 预测
-    eac: float               # Estimate at Completion
-    etc: float               # Estimate to Complete
-    vac: float               # Variance at Completion
-    
-    # 百分比完成
-    percent_complete: float
-    percent_spent: float
-    
-    # 健康状态
-    schedule_health: str     # good/warning/critical
-    cost_health: str
-    
-    # 解读
-    interpretation: str
-
-
-@dataclass
-class ScenarioResult:
-    """场景模拟结果"""
-    scenario_name: str  # optimistic/baseline/pessimistic
-    assumptions: Dict[str, Any]
-    
-    # 预测
-    completion_probability: float
-    estimated_duration: float
-    estimated_cost: float
-    
-    # 分布
-    duration_p10: float
-    duration_p50: float
-    duration_p90: float
-    
-    # 关键行动
-    key_actions: List[str]
-```
-
-### 5.2 数据库Schema
-
-```sql
--- PostgreSQL Schema
-
--- 想法表
-CREATE TABLE ideas (
-    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    raw_text TEXT NOT NULL,
-    proposition_form TEXT,
-    status VARCHAR(50) NOT NULL DEFAULT 'draft',
-    
-    -- 评估
-    feasibility_score FLOAT DEFAULT 0.5,
-    confidence FLOAT DEFAULT 0.5,
-    
-    -- 结果
-    final_success BOOLEAN,
-    final_score FLOAT,
-    
-    -- 时间
-    created_at TIMESTAMP DEFAULT NOW(),
-    updated_at TIMESTAMP DEFAULT NOW(),
-    completed_at TIMESTAMP,
-    
-    -- 索引
-    feature_vector VECTOR(256)
-);
-
--- 规格表
-CREATE TABLE specifications (
-    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    idea_id UUID REFERENCES ideas(id) ON DELETE CASCADE,
-    
-    goal_state TEXT NOT NULL,
-    success_criteria JSONB NOT NULL DEFAULT '[]',
-    hard_constraints JSONB DEFAULT '[]',
-    soft_constraints JSONB DEFAULT '[]',
-    assumptions JSONB DEFAULT '[]',
-    scope_in JSONB DEFAULT '[]',
-    scope_out JSONB DEFAULT '[]',
-    
-    deadline TIMESTAMP,
-    budget FLOAT,
-    
-    created_at TIMESTAMP DEFAULT NOW()
-);
-
--- 任务表
 CREATE TABLE tasks (
-    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    idea_id UUID REFERENCES ideas(id) ON DELETE CASCADE,
-    
-    task_id VARCHAR(50) NOT NULL,  -- A1, B1, etc.
-    name TEXT NOT NULL,
-    description TEXT,
-    phase VARCHAR(10),
-    
-    -- 估计
-    estimated_hours FLOAT NOT NULL,
-    estimated_cost FLOAT DEFAULT 0,
-    
-    -- 实际
-    actual_hours FLOAT DEFAULT 0,
-    actual_cost FLOAT DEFAULT 0,
-    
-    -- 状态
-    status VARCHAR(50) DEFAULT 'pending',
-    progress FLOAT DEFAULT 0,
-    
-    -- 标记
-    is_critical BOOLEAN DEFAULT FALSE,
-    is_milestone BOOLEAN DEFAULT FALSE,
-    
-    -- 风险
-    risk_level FLOAT DEFAULT 0.5,
-    risk_factors JSONB DEFAULT '[]',
-    
-    -- 依赖
-    dependencies JSONB DEFAULT '[]',
-    
-    -- 时间
-    started_at TIMESTAMP,
-    completed_at TIMESTAMP,
-    due_date TIMESTAMP,
-    
-    created_at TIMESTAMP DEFAULT NOW()
+  id TEXT NOT NULL,
+  project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  parent_id TEXT,
+  name TEXT NOT NULL,
+  description TEXT NOT NULL DEFAULT '',
+  estimated_hours REAL NOT NULL,
+  actual_hours REAL NOT NULL DEFAULT 0,
+  progress REAL NOT NULL DEFAULT 0,
+  status TEXT NOT NULL,
+  dependencies_json TEXT NOT NULL DEFAULT '[]',
+  risk_level REAL NOT NULL DEFAULT 0.4,
+  criteria TEXT NOT NULL DEFAULT '',
+  sort_order INTEGER NOT NULL,
+  PRIMARY KEY (project_id, id)
 );
-
--- 验证报告表
-CREATE TABLE validation_reports (
-    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    idea_id UUID REFERENCES ideas(id) ON DELETE CASCADE,
-    
-    checks JSONB NOT NULL,
-    overall_result VARCHAR(20) NOT NULL,
-    proposition_type VARCHAR(50) NOT NULL,
-    suggestions JSONB DEFAULT '[]',
-    score FLOAT,
-    
-    created_at TIMESTAMP DEFAULT NOW()
-);
-
--- 反馈记录表
-CREATE TABLE feedback_records (
-    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    idea_id UUID REFERENCES ideas(id) ON DELETE CASCADE,
-    task_id VARCHAR(50) NOT NULL,
-    
-    actual_hours FLOAT NOT NULL,
-    actual_cost FLOAT,
-    quality_score FLOAT,
-    
-    time_deviation FLOAT,
-    cost_deviation FLOAT,
-    
-    blockers_encountered JSONB DEFAULT '[]',
-    risks_realized JSONB DEFAULT '[]',
-    notes TEXT,
-    
-    recorded_at TIMESTAMP DEFAULT NOW()
-);
-
--- 警报表
-CREATE TABLE alerts (
-    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    idea_id UUID REFERENCES ideas(id) ON DELETE CASCADE,
-    
-    level VARCHAR(20) NOT NULL,
-    category VARCHAR(50) NOT NULL,
-    title TEXT NOT NULL,
-    message TEXT NOT NULL,
-    details JSONB DEFAULT '{}',
-    suggested_actions JSONB DEFAULT '[]',
-    
-    is_active BOOLEAN DEFAULT TRUE,
-    acknowledged BOOLEAN DEFAULT FALSE,
-    resolved BOOLEAN DEFAULT FALSE,
-    
-    created_at TIMESTAMP DEFAULT NOW(),
-    acknowledged_at TIMESTAMP,
-    resolved_at TIMESTAMP
-);
-
--- 历史项目表 (用于大数据对比)
-CREATE TABLE historical_projects (
-    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    name TEXT NOT NULL,
-    domain TEXT,
-    description TEXT,
-    
-    -- 规格摘要
-    goal_state TEXT,
-    criteria_count INT,
-    constraints_count INT,
-    assumptions_count INT,
-    
-    -- 执行数据
-    estimated_hours FLOAT,
-    actual_hours FLOAT,
-    time_deviation FLOAT,
-    
-    estimated_cost FLOAT,
-    actual_cost FLOAT,
-    cost_deviation FLOAT,
-    
-    -- 结果
-    success BOOLEAN,
-    success_score FLOAT,
-    
-    -- 因素
-    success_factors JSONB DEFAULT '[]',
-    failure_factors JSONB DEFAULT '[]',
-    lessons_learned JSONB DEFAULT '[]',
-    
-    -- 特征向量
-    feature_vector VECTOR(256),
-    
-    created_at TIMESTAMP DEFAULT NOW()
-);
-
--- 领域基准表
-CREATE TABLE domain_benchmarks (
-    domain VARCHAR(100) PRIMARY KEY,
-    
-    avg_success_rate FLOAT,
-    success_rate_std FLOAT,
-    
-    avg_duration_hours FLOAT,
-    duration_std FLOAT,
-    
-    avg_time_deviation FLOAT,
-    
-    risk_distribution JSONB,
-    
-    sample_size INT,
-    updated_at TIMESTAMP DEFAULT NOW()
-);
-
--- 建议模板表
-CREATE TABLE suggestion_templates (
-    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    alert_category VARCHAR(50) NOT NULL,
-    alert_level VARCHAR(20) NOT NULL,
-    
-    suggestion_type VARCHAR(50) NOT NULL,
-    title TEXT NOT NULL,
-    description TEXT NOT NULL,
-    steps JSONB DEFAULT '[]',
-    
-    expected_impact TEXT,
-    implementation_effort TEXT,
-    
-    created_at TIMESTAMP DEFAULT NOW()
-);
-
--- 索引
-CREATE INDEX idx_ideas_status ON ideas(status);
-CREATE INDEX idx_ideas_created ON ideas(created_at);
-CREATE INDEX idx_tasks_idea ON tasks(idea_id);
-CREATE INDEX idx_tasks_status ON tasks(status);
-CREATE INDEX idx_feedback_idea ON feedback_records(idea_id);
-CREATE INDEX idx_alerts_idea ON alerts(idea_id);
-CREATE INDEX idx_alerts_active ON alerts(is_active);
-CREATE INDEX idx_historical_domain ON historical_projects(domain);
-
--- 向量索引 (需要pgvector扩展)
-CREATE INDEX idx_ideas_vector ON ideas USING ivfflat (feature_vector vector_cosine_ops);
-CREATE INDEX idx_historical_vector ON historical_projects USING ivfflat (feature_vector vector_cosine_ops);
 ```
 
----
+启动时如果 `backend/data/projects/*.json` 里的 id 还不在库中，按现有保存格式导入一次：`idea → raw_idea`，`analysis → proposition`，`tasks` 做归一化，`chain_data + llm_diagnosis → chain`。导入成功的文件留在原地，不删除。
 
-## 6. API设计规范
+`settings.json` 与 `*.db` 加入 `.gitignore`。现有规则已经忽略 `backend/data/projects/*.json`。
 
-### 6.1 REST API
+桌面模式与开发模式共用这个文件，路径相对 `backend/`。
 
-```yaml
-# OpenAPI 3.0 规范
+## 8. 前端
 
-openapi: 3.0.0
-info:
-  title: Idea Navigator API
-  version: 2.0.0
-  description: 想法导航系统API
+`IdeaNavigatorSystem` 不再用十几份独立 state 拼项目。它持有 `project: Project | null`。三个页签、设置、项目管理都从这里读。
 
-paths:
-  # ==================== 想法管理 ====================
-  /api/ideas:
-    post:
-      summary: 创建新想法
-      requestBody:
-        content:
-          application/json:
-            schema:
-              type: object
-              properties:
-                raw_text:
-                  type: string
-                  description: 原始想法文本
-      responses:
-        201:
-          description: 创建成功
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/Idea'
-    
-    get:
-      summary: 获取想法列表
-      parameters:
-        - name: status
-          in: query
-          schema:
-            type: string
-        - name: limit
-          in: query
-          schema:
-            type: integer
-            default: 20
-        - name: offset
-          in: query
-          schema:
-            type: integer
-            default: 0
-      responses:
-        200:
-          description: 成功
-          content:
-            application/json:
-              schema:
-                type: array
-                items:
-                  $ref: '#/components/schemas/Idea'
+`frontend/src/api/client.js` 成为唯一的 `fetch` 入口，覆盖第 6 节的项目接口和 LLM 配置接口。组件里不再写 URL。
 
-  /api/ideas/{id}:
-    get:
-      summary: 获取想法详情
-      responses:
-        200:
-          description: 成功
-    
-    patch:
-      summary: 更新想法
-      responses:
-        200:
-          description: 成功
-    
-    delete:
-      summary: 删除想法
-      responses:
-        204:
-          description: 删除成功
+交互差异：
 
-  # ==================== 验证 ====================
-  /api/ideas/{id}/validate:
-    post:
-      summary: 验证想法
-      responses:
-        200:
-          description: 验证结果
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ValidationReport'
+- 发送一句话调用 `POST /projects/{id}/turns`。还没有项目时先 `POST /projects`。
+- 回答追问走同一个 turns，不再在浏览器里手工维护 `analysisHistory`。历史以服务端消息为准。
+- 任务进度调用 PATCH，返回的项目替换本地项目，诊断页的 facts 跟着变。
+- 打开诊断页时，若 `chain.facts` 为空或 `updated_at` 旧于任务变更，自动 `POST .../diagnose`。已有 narrative 时先渲染 facts，叙述区显示上一次结果，用户可重新诊断。
+- 项目管理弹层的保存改为给当前项目改名并立即 PATCH；列表来自 `GET /projects`。加载改为 `GET /projects/{id}`。
+- 命题卡片上增加六维校验结果。`fail` 时「生成执行计划」改为需要确认的覆盖。
+- 任务页在总进度旁边显示关键路径和 p50 工期；没有 path 时只显示任务，不留空图表。
 
-  # ==================== 规格 ====================
-  /api/ideas/{id}/specification:
-    post:
-      summary: 设置规格
-      requestBody:
-        content:
-          application/json:
-            schema:
-              $ref: '#/components/schemas/Specification'
-      responses:
-        200:
-          description: 成功
+PDF 导出保持在浏览器里用 `html2pdf.js`，不新增服务端渲染。
 
-  # ==================== 规划 ====================
-  /api/ideas/{id}/plan:
-    post:
-      summary: 生成执行计划
-      responses:
-        200:
-          description: 执行路径
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ExecutionPath'
+## 9. 分阶段实施
 
-  # ==================== 任务 ====================
-  /api/ideas/{id}/tasks:
-    get:
-      summary: 获取任务列表
-      responses:
-        200:
-          description: 成功
+每一阶段都可以单独合并，前一阶段的接口在下一阶段仍可用。
 
-  /api/ideas/{id}/tasks/{taskId}:
-    patch:
-      summary: 更新任务
-      requestBody:
-        content:
-          application/json:
-            schema:
-              type: object
-              properties:
-                status:
-                  type: string
-                progress:
-                  type: number
-                actual_hours:
-                  type: number
-      responses:
-        200:
-          description: 成功
+### 阶段 1 — 一个 Project，自动落盘
 
-  /api/ideas/{id}/tasks/{taskId}/start:
-    post:
-      summary: 开始任务
-      responses:
-        200:
-          description: 成功
+- 增加 `Project`、SQLite、`ProjectService`。
+- `/api/projects` 可用。
+- 旧 `/api/project/*` 改为读写同一张表。
+- 设置写入 `settings.json`。
+- 启动导入已有 JSON。
+- 前端改为持有 `Project`，发送、进度、诊断结果都经保存接口落盘。此阶段可以仍调用现有 LLM 路由，由包装层同步写回 Project。
 
-  /api/ideas/{id}/tasks/{taskId}/complete:
-    post:
-      summary: 完成任务
-      requestBody:
-        content:
-          application/json:
-            schema:
-              type: object
-              properties:
-                actual_hours:
-                  type: number
-                quality_score:
-                  type: number
-                notes:
-                  type: string
-      responses:
-        200:
-          description: 成功
+完成标准：刷新页面后，命题、任务进度、诊断 facts 还在；重启 uvicorn 后 API Key 还在；`GET /llm/config` 看不到 Key。
 
-  # ==================== 评估 ====================
-  /api/ideas/{id}/assess:
-    get:
-      summary: 获取可行性评估
-      responses:
-        200:
-          description: 评估结果
-          content:
-            application/json:
-              schema:
-                type: object
-                properties:
-                  probability:
-                    type: number
-                  confidence:
-                    type: number
-                  factors:
-                    type: object
+### 阶段 2 — 规则引擎接到规划结果上
 
-  # ==================== 大数据对比 ====================
-  /api/ideas/{id}/compare:
-    get:
-      summary: 大数据对比分析
-      parameters:
-        - name: limit
-          in: query
-          schema:
-            type: integer
-            default: 10
-      responses:
-        200:
-          description: 对比结果
-          content:
-            application/json:
-              schema:
-                type: object
-                properties:
-                  similar_projects:
-                    type: array
-                    items:
-                      $ref: '#/components/schemas/SimilarProject'
-                  benchmark:
-                    $ref: '#/components/schemas/Benchmark'
-                  patterns:
-                    $ref: '#/components/schemas/PatternAnalysis'
+- `POST /plan` 串联归一化、关键路径、蒙特卡洛。
+- 每轮 turns 之后跑 `ValidationEngine`。
+- 规划门按 4.1 执行。
+- 前端客户端切到 `/projects`，页内 `fetch` 移除。
+- `/api/ideas` 标废弃。
 
-  # ==================== 反馈 ====================
-  /api/ideas/{id}/feedback:
-    post:
-      summary: 记录反馈
-      requestBody:
-        content:
-          application/json:
-            schema:
-              $ref: '#/components/schemas/FeedbackRecord'
-      responses:
-        201:
-          description: 创建成功
-    
-    get:
-      summary: 获取反馈记录
-      responses:
-        200:
-          description: 成功
+完成标准：LLM 返回的任务带关键路径；环和缺失工时出现在 `path.warnings`；`fail` 的想法默认不能规划。
 
-  /api/ideas/{id}/deviation:
-    get:
-      summary: 获取偏差分析
-      responses:
-        200:
-          description: 偏差报告
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/DeviationReport'
+### 阶段 3 — 执行回写诊断
 
-  # ==================== 建议 ====================
-  /api/ideas/{id}/alerts:
-    get:
-      summary: 获取警报列表
-      parameters:
-        - name: active_only
-          in: query
-          schema:
-            type: boolean
-            default: true
-      responses:
-        200:
-          description: 成功
+- PATCH 任务后重算 facts。
+- 复盘笔记和「下一资源」可编辑并参与质押、识别判定。
+- 诊断叙述使用 facts，冲突字段丢弃。
+- 为 `derive_chain_facts`、`normalize_tasks`、跳步检测补单元测试。
 
-  /api/ideas/{id}/alerts/{alertId}/acknowledge:
-    post:
-      summary: 确认警报
-      responses:
-        200:
-          description: 成功
+完成标准：完成一个带实际工时的任务并写上 lesson 后，质押从 `not_done` 变为 `done`；填了 `next_resource` 后识别变为 `done`。未执行时这两项保持 `not_done`。
 
-  /api/ideas/{id}/alerts/{alertId}/resolve:
-    post:
-      summary: 解决警报
-      responses:
-        200:
-          description: 成功
+### 阶段 4 — 建议，并收束重复引擎
 
-  /api/ideas/{id}/suggestions:
-    get:
-      summary: 获取建议
-      responses:
-        200:
-          description: 成功
-          content:
-            application/json:
-              schema:
-                type: array
-                items:
-                  $ref: '#/components/schemas/Suggestion'
+- `POST /advice` 使用现有 `get_execution_advice` 提示词，任务页对卡住的任务可请求建议。
+- 把根目录 LLM 引擎里仍需要的提示词迁入 `app.core.llm_service`。
+- 删除 FastAPI 对旧包装路由的注册。根目录 `llm_*.py` 退出导入路径。`navigator.py` 里的 `LLMEnhancedIdeaNavigator` 一并退出，规则类 `ValidationEngine`、`PathOptimizer`、`ExecutionTracker` 留在可导入模块中（可挪到 `backend/app/core/`，对外行为不变）。
 
-  /api/ideas/{id}/suggestions/{suggestionId}/apply:
-    post:
-      summary: 应用建议
-      responses:
-        200:
-          description: 成功
+完成标准：后端进程不再导入根目录 `llm_service.py`；建议请求走同一把 API Key。
 
-  # ==================== 进度追踪 ====================
-  /api/ideas/{id}/progress:
-    get:
-      summary: 获取进度快照
-      responses:
-        200:
-          description: 成功
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ProgressSnapshot'
+## 10. 范围之外
 
-  /api/ideas/{id}/evm:
-    get:
-      summary: 获取挣值分析
-      responses:
-        200:
-          description: 成功
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/EVMMetrics'
+下面这些出现在 v2 档案里。v3 不设计它们的表、接口和界面，避免方案再次超前于单用户产品：
 
-  /api/ideas/{id}/burndown:
-    get:
-      summary: 获取燃尽图数据
-      responses:
-        200:
-          description: 成功
+- 多用户、账号、权限
+- PostgreSQL、pgvector、Redis、Celery、Docker Compose 作为运行要求
+- 历史项目向量检索、行业基准、相似项目推荐
+- 挣值分析、燃尽图、What-if、敏感性龙卷风图
+- 甘特图作为独立交付（关键路径的时间字段已经够任务页使用）
+- 知识库模板市场、警报状态机的确认/解决流
 
-  # ==================== 模拟 ====================
-  /api/ideas/{id}/simulate:
-    post:
-      summary: 运行模拟
-      requestBody:
-        content:
-          application/json:
-            schema:
-              type: object
-              properties:
-                type:
-                  type: string
-                  enum: [monte_carlo, what_if, scenario]
-                params:
-                  type: object
-      responses:
-        200:
-          description: 模拟结果
+若以后项目数量多到需要对照历史，再在 `projects` 上加只读统计，而不是先上向量库。
 
-  /api/ideas/{id}/sensitivity:
-    get:
-      summary: 敏感性分析
-      responses:
-        200:
-          description: 成功
+## 11. 验收
 
-  /api/ideas/{id}/scenarios:
-    get:
-      summary: 场景规划
-      responses:
-        200:
-          description: 成功
+从空数据目录开始：
 
-components:
-  schemas:
-    Idea:
-      type: object
-      properties:
-        id:
-          type: string
-        raw_text:
-          type: string
-        status:
-          type: string
-        feasibility_score:
-          type: number
-        confidence:
-          type: number
-        created_at:
-          type: string
-          format: date-time
-    
-    Specification:
-      type: object
-      properties:
-        goal_state:
-          type: string
-        success_criteria:
-          type: array
-        hard_constraints:
-          type: array
-        soft_constraints:
-          type: array
-        assumptions:
-          type: array
-        deadline:
-          type: string
-          format: date-time
-        budget:
-          type: number
-    
-    ValidationReport:
-      type: object
-      properties:
-        checks:
-          type: array
-        overall_result:
-          type: string
-        proposition_type:
-          type: string
-        suggestions:
-          type: array
-        score:
-          type: number
-    
-    ExecutionPath:
-      type: object
-      properties:
-        tasks:
-          type: array
-        milestones:
-          type: array
-        critical_path:
-          type: array
-        total_duration:
-          type: number
-    
-    SimilarProject:
-      type: object
-      properties:
-        project_id:
-          type: string
-        name:
-          type: string
-        similarity_score:
-          type: number
-        success:
-          type: boolean
-    
-    FeedbackRecord:
-      type: object
-      properties:
-        task_id:
-          type: string
-        actual_hours:
-          type: number
-        notes:
-          type: string
-    
-    Suggestion:
-      type: object
-      properties:
-        type:
-          type: string
-        title:
-          type: string
-        description:
-          type: string
-        priority:
-          type: integer
-        steps:
-          type: array
-    
-    EVMMetrics:
-      type: object
-      properties:
-        planned_value:
-          type: number
-        earned_value:
-          type: number
-        actual_cost:
-          type: number
-        spi:
-          type: number
-        cpi:
-          type: number
+1. 配置一个 OpenAI 兼容 Key，重启后端，`/api/llm/status` 仍为 `connected`，响应体没有 Key。
+2. 输入「我想在 6 个月内做出一个有 10 个付费用户的库存工具」，多轮回答直到命题完成。
+3. 六维校验展示在命题卡片上。若结果为 `fail`，规划按钮要求确认。
+4. 生成计划后能看到任务、关键路径和 p50 工期。把一个任务进度拖到 100% 并填写实际工时，刷新后进度仍在。
+5. 打开诊断，确权/定价随命题变化；未完成任务时质押与识别为 `not_done`。补上 lesson 和 next_resource 后，这两项变为 `done`，叙述里的当前态与 facts 一致。
+6. 已有的 `backend/data/projects/*.json` 在首次启动后出现在项目列表里。
+
+测试落在 `backend/tests/`：归一化、六维校验对固定例句、链式事实表、JSON 导入。LLM 调用用假的 `LLMService.chat`，不访问外网。
+
+## 12. 文件布局（阶段 4 结束时）
+
+```text
+backend/app/core/project.py        Project 及子结构
+backend/app/core/store.py          SQLite
+backend/app/core/service.py        编排：回合、规划、诊断
+backend/app/core/normalize.py      任务归一化
+backend/app/core/chain_thinking.py 事实层 + 叙述
+backend/app/core/llm_service.py    唯一 LLM 客户端与提示词
+backend/app/core/validate.py       从 navigator.ValidationEngine 迁入
+backend/app/core/path.py           从 navigator.PathOptimizer 迁入
+backend/app/api/routes.py          /projects 与保留的配置路由
+backend/data/ideanavigator.db      运行时生成
+backend/data/settings.json         运行时生成，git 忽略
+frontend/src/api/client.js         唯一 HTTP 客户端
+frontend/src/components/IdeaNavigator/index.jsx
 ```
 
----
-
-## 7. 开发路线图
-
-### Phase 1: 基础架构 (已完成)
-
-- [x] 核心数据结构定义
-- [x] 验证引擎
-- [x] 贝叶斯评估器
-- [x] 任务分解器
-- [x] 路径优化器
-- [x] 蒙特卡洛模拟器
-- [x] 基础UI组件
-
-### Phase 2: 大数据对比功能 (待开发)
-
-```
-Week 1-2: 数据基础设施
-├── 设计数据库Schema
-├── 实现特征提取器
-├── 实现相似度模型
-└── 构建向量索引
-
-Week 3-4: 对比引擎
-├── 实现相似项目匹配
-├── 实现基准对比
-├── 实现模式识别
-└── 实现统计分析
-
-Week 5: UI组件
-├── 相似项目列表
-├── 基准对比雷达图
-├── 模式匹配展示
-└── 统计分析图表
-```
-
-### Phase 3: 反馈功能 (待开发)
-
-```
-Week 6-7: 反馈引擎
-├── 实际数据记录
-├── 偏差分析
-├── 模型更新
-└── 经验提取
-
-Week 8: UI组件
-├── 数据输入表单
-├── 预期vs实际对比图
-├── 偏差仪表盘
-└── 经验教训展示
-```
-
-### Phase 4: 建议功能 (待开发)
-
-```
-Week 9-10: 建议引擎
-├── 实时监控
-├── 警报生成
-├── 纠正建议
-├── 优化推荐
-└── 知识库
-
-Week 11: UI组件
-├── 警报通知栏
-├── 建议卡片
-├── AI助手对话
-└── 优化推荐展示
-```
-
-### Phase 5: 高级进度追踪 (待开发)
-
-```
-Week 12-13: 追踪引擎
-├── 挣值分析
-├── 燃尽图
-├── 完成预测
-└── 健康评估
-
-Week 14: 模拟器
-├── What-If分析
-├── 敏感性分析
-├── 场景规划
-├── 高级蒙特卡洛
-
-Week 15-16: UI组件
-├── EVM图表
-├── 燃尽图
-├── 龙卷风图
-├── 场景对比
-└── 模拟控制面板
-```
-
-### Phase 6: 集成测试 & 优化
-
-```
-Week 17-18:
-├── 端到端测试
-├── 性能优化
-├── 用户体验优化
-└── 文档完善
-```
-
----
-
-## 8. 技术栈
-
-### 8.1 后端
-
-```yaml
-语言: Python 3.11+
-
-框架:
-  - FastAPI: REST API
-  - SQLAlchemy: ORM
-  - Pydantic: 数据验证
-
-数据库:
-  - PostgreSQL 15+: 主数据库
-  - pgvector: 向量索引
-  - Redis: 缓存
-
-机器学习:
-  - NumPy: 数值计算
-  - SciPy: 科学计算
-  - scikit-learn: ML算法
-  - PyTorch: 深度学习 (可选)
-
-其他:
-  - Celery: 任务队列
-  - pytest: 测试
-  - Alembic: 数据库迁移
-```
-
-### 8.2 前端
-
-```yaml
-框架: React 18+
-
-UI库:
-  - Tailwind CSS: 样式
-  - Lucide React: 图标
-  - Recharts: 图表
-  - D3.js: 高级可视化
-
-状态管理:
-  - Zustand: 状态管理
-  - React Query: 数据获取
-
-其他:
-  - TypeScript: 类型安全
-  - Vite: 构建工具
-```
-
-### 8.3 部署
-
-```yaml
-容器: Docker + Docker Compose
-
-云服务:
-  - AWS / GCP / Azure
-  - 或 Vercel (前端) + Railway (后端)
-
-监控:
-  - Prometheus: 指标
-  - Grafana: 仪表盘
-  - Sentry: 错误追踪
-```
-
----
-
-## 附录A: 文件结构
-
-```
-idea-navigator/
-├── README.md                    # 本文件
-├── PROJECT.md                   # 项目档案
-│
-├── backend/
-│   ├── app/
-│   │   ├── __init__.py
-│   │   ├── main.py             # FastAPI 入口
-│   │   ├── config.py           # 配置
-│   │   │
-│   │   ├── api/                # API路由
-│   │   │   ├── __init__.py
-│   │   │   ├── ideas.py
-│   │   │   ├── tasks.py
-│   │   │   ├── feedback.py
-│   │   │   ├── comparison.py
-│   │   │   └── simulation.py
-│   │   │
-│   │   ├── core/               # 核心引擎
-│   │   │   ├── __init__.py
-│   │   │   ├── validator.py    # 验证引擎
-│   │   │   ├── assessor.py     # 评估引擎
-│   │   │   ├── planner.py      # 规划引擎
-│   │   │   ├── executor.py     # 执行引擎
-│   │   │   ├── feedback.py     # 反馈引擎
-│   │   │   └── advisor.py      # 建议引擎
-│   │   │
-│   │   ├── intelligence/       # 智能层
-│   │   │   ├── __init__.py
-│   │   │   ├── comparator.py   # 大数据对比
-│   │   │   ├── predictor.py    # 预测模型
-│   │   │   ├── simulator.py    # 模拟器
-│   │   │   └── knowledge.py    # 知识库
-│   │   │
-│   │   ├── models/             # 数据模型
-│   │   │   ├── __init__.py
-│   │   │   ├── idea.py
-│   │   │   ├── task.py
-│   │   │   ├── feedback.py
-│   │   │   └── alert.py
-│   │   │
-│   │   ├── db/                 # 数据库
-│   │   │   ├── __init__.py
-│   │   │   ├── database.py
-│   │   │   ├── repositories/
-│   │   │   └── migrations/
-│   │   │
-│   │   └── utils/              # 工具
-│   │       ├── __init__.py
-│   │       └── helpers.py
-│   │
-│   ├── tests/                  # 测试
-│   ├── requirements.txt
-│   └── Dockerfile
-│
-├── frontend/
-│   ├── src/
-│   │   ├── App.tsx
-│   │   ├── main.tsx
-│   │   │
-│   │   ├── components/         # 组件
-│   │   │   ├── common/         # 通用组件
-│   │   │   ├── validation/     # 验证相关
-│   │   │   ├── planning/       # 规划相关
-│   │   │   ├── execution/      # 执行相关
-│   │   │   ├── feedback/       # 反馈相关
-│   │   │   ├── comparison/     # 对比相关
-│   │   │   └── simulation/     # 模拟相关
-│   │   │
-│   │   ├── hooks/              # 自定义Hooks
-│   │   ├── services/           # API服务
-│   │   ├── stores/             # 状态管理
-│   │   ├── types/              # TypeScript类型
-│   │   └── utils/              # 工具函数
-│   │
-│   ├── package.json
-│   ├── tsconfig.json
-│   ├── vite.config.ts
-│   └── Dockerfile
-│
-├── docs/                       # 文档
-│   ├── api.md
-│   ├── architecture.md
-│   └── user-guide.md
-│
-├── scripts/                    # 脚本
-│   ├── init_db.py
-│   ├── seed_data.py
-│   └── migrate.py
-│
-├── docker-compose.yml
-└── .env.example
-```
-
----
-
-## 附录B: 快速启动
-
-```bash
-# 1. 克隆项目
-git clone <repo>
-cd idea-navigator
-
-# 2. 环境配置
-cp .env.example .env
-# 编辑 .env 配置数据库等
-
-# 3. 启动服务
-docker-compose up -d
-
-# 4. 初始化数据库
-docker-compose exec backend python scripts/init_db.py
-
-# 5. 访问
-# 前端: http://localhost:3000
-# API: http://localhost:8000/docs
-```
-
----
-
-**想法是方程，现实是解，导航是求解过程。**
-
-*凡不可说的，必须沉默。凡可说的，必须实现。*
+根目录 `ml_engine.py` 的蒙特卡洛类在阶段 2 由 `service.py` 导入。贝叶斯模型与历史学习器留在文件里，v3 的请求路径不调用它们。
